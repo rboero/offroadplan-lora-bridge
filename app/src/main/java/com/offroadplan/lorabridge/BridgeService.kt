@@ -22,8 +22,13 @@ class BridgeService : Service() {
     override fun onCreate() {
         Bridge.init(this)
         core.onSession = { up ->
-            if (up) startForegroundService(Intent(this, BridgeService::class.java))
-            else startService(Intent(this, BridgeService::class.java).setAction(ACTION_STOP))
+            sessionUp = up
+            if (up) {
+                try { startForegroundService(Intent(this, BridgeService::class.java)) } catch (e: RuntimeException) { /* not allowed now: the bound link still works, without the notification */ }
+            } else {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
         trust = CertTrust(packageManager, BuildConfig.OFFROADPLAN_CERT_SHA256)
         messenger = Messenger(Handler(Looper.getMainLooper()) { msg -> handle(msg); true })
@@ -60,14 +65,16 @@ class BridgeService : Service() {
         startForeground(1, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
     }
 
+    /** Another app can start this exported service: only the start our own hello caused gets a notification. */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return START_NOT_STICKY }
-        foreground()
+        if (sessionUp) {
+            try { foreground() } catch (e: RuntimeException) { /* e.g. Bluetooth permission not granted yet on Android 14+ */ }
+        }
         return START_NOT_STICKY
     }
 
     private companion object {
         const val CHANNEL = "link"
-        const val ACTION_STOP = "stop"
+        @Volatile var sessionUp = false
     }
 }

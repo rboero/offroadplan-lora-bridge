@@ -37,11 +37,19 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
     private val ops = ArrayDeque<() -> Boolean>()
     private var busy = false
     private var connectDone: ((Boolean) -> Unit)? = null
+    private val waiters = mutableListOf<(Boolean) -> Unit>()
+    private val watchdog = Runnable { fail() }
+
+    /** Counts each new link, so an answer or a bond from an older attempt can never act on the current one. */
+    var generation = 0; private set
 
     override val bonded: Boolean get() = device?.bondState == BluetoothDevice.BOND_BONDED
     val connected: Boolean get() = gatt != null && toRadio != null
 
     // ---- scan ----
+
+    /** Android 8 to 11 cannot scan without the location permission, which this app never asks for: it lists the already-paired nodes instead. */
+    fun pairedNodes(): List<BluetoothDevice> = if (Build.VERSION.SDK_INT >= 31) emptyList() else adapter?.bondedDevices.orEmpty().filter { it.name?.startsWith("Meshtastic") == true }
 
     fun scan(millis: Long, done: (List<ScanResult>) -> Unit) {
         val scanner = adapter?.bluetoothLeScanner ?: return done(emptyList())
@@ -59,15 +67,18 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
     fun connect(target: BluetoothDevice, done: (Boolean) -> Unit) {
         close()
         device = target
+        val mine = ++generation
         if (target.bondState == BluetoothDevice.BOND_BONDED) return openGatt(target, done)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
                 val d = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java) else @Suppress("DEPRECATION") i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                 if (d?.address != target.address) return
-                when (i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1)) {
-                    BluetoothDevice.BOND_BONDED -> { context.unregisterReceiver(this); openGatt(target, done) }
-                    BluetoothDevice.BOND_NONE -> { context.unregisterReceiver(this); done(false) }
-                }
+                val state = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1)
+                if (state != BluetoothDevice.BOND_BONDED && state != BluetoothDevice.BOND_NONE) return
+                context.unregisterReceiver(this)
+                // A newer identify took over while the rider was typing the PIN: this one ends here.
+                if (mine != generation) return done(false)
+                if (state == BluetoothDevice.BOND_BONDED) openGatt(target, done) else done(false)
             }
         }
         context.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
@@ -86,8 +97,20 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
     }
 
     fun close() {
+        main.removeCallbacks(watchdog)
         ops.clear(); busy = false; draining = false; wantDrain = false
         gatt?.close(); gatt = null; toRadio = null; fromRadio = null
+        val w = waiters.toList(); waiters.clear()
+        w.forEach { it(false) }
+    }
+
+    /** One failed GATT step ends the link: nothing queued behind it may reach the node. */
+    private fun fail() { val wasUp = toRadio != null; close(); onLink(false); if (!wasUp) finishConnect(false) }
+
+    /** Calls [done] with true once every queued write has reached the node, or false if the link failed first. */
+    fun whenIdle(done: (Boolean) -> Unit) {
+        if (gatt == null) return done(false)
+        if (ops.isEmpty() && !busy) done(true) else waiters += done
     }
 
     // ---- NodeTransport ----
@@ -118,16 +141,21 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
 
     private fun next() {
         if (busy) return
-        val op = ops.removeFirstOrNull() ?: return
+        val op = ops.removeFirstOrNull() ?: run {
+            val w = waiters.toList(); waiters.clear(); w.forEach { it(true) }
+            return
+        }
         busy = true
-        if (!op()) { busy = false; draining = false; next() }
+        main.removeCallbacks(watchdog); main.postDelayed(watchdog, OP_TIMEOUT_MS)
+        if (!op()) fail()
     }
 
-    private fun opDone() { busy = false; next() }
+    private fun opDone() { main.removeCallbacks(watchdog); busy = false; next() }
 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             main.post {
+                if (g !== gatt) return@post g.close()
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                     if (!g.requestMtu(512)) g.discoverServices()
                 } else {
@@ -138,10 +166,11 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
             }
         }
 
-        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { main.post { g.discoverServices() } }
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { main.post { if (g === gatt) g.discoverServices() } }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             main.post {
+                if (g !== gatt) return@post
                 val s = g.getService(SERVICE)
                 toRadio = s?.getCharacteristic(TO_RADIO); fromRadio = s?.getCharacteristic(FROM_RADIO)
                 val num = s?.getCharacteristic(FROM_NUM)
@@ -156,32 +185,34 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            main.post { opDone(); if (status == BluetoothGatt.GATT_SUCCESS && connectDone != null) { onLink(true); finishConnect(true) } else if (status != BluetoothGatt.GATT_SUCCESS) { close(); finishConnect(false) } }
+            main.post { if (g !== gatt) return@post; if (status != BluetoothGatt.GATT_SUCCESS) return@post fail(); opDone(); if (connectDone != null) { onLink(true); finishConnect(true) } }
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            main.post { opDone(); if (status != BluetoothGatt.GATT_SUCCESS) { close(); onLink(false) } }
+            main.post { if (g !== gatt) return@post; if (status != BluetoothGatt.GATT_SUCCESS) fail() else opDone() }
         }
 
         @Deprecated("API 33 uses the value overload")
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            @Suppress("DEPRECATION") handleRead(c.value, status)
+            @Suppress("DEPRECATION") handleRead(g, c.value, status)
         }
 
-        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) = handleRead(value, status)
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) = handleRead(g, value, status)
 
         @Deprecated("API 33 uses the value overload")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { main.post { drain() } }
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) { main.post { drain() } }
     }
 
-    private fun handleRead(value: ByteArray?, status: Int) {
+    private fun handleRead(g: BluetoothGatt, value: ByteArray?, status: Int) {
         main.post {
+            if (g !== gatt) return@post
+            if (status != BluetoothGatt.GATT_SUCCESS) return@post fail()
             opDone()
-            if (status == BluetoothGatt.GATT_SUCCESS && value != null && value.isNotEmpty()) {
+            if (value != null && value.isNotEmpty()) {
                 onFromRadio(value)
-                val g = gatt; val c = fromRadio
-                if (g != null && c != null) enqueue { g.readCharacteristic(c) }
+                val c = fromRadio
+                if (c != null) enqueue { g.readCharacteristic(c) }
             } else {
                 draining = false
                 if (wantDrain) { wantDrain = false; drain() }
@@ -194,6 +225,7 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
         val TO_RADIO: UUID = UUID.fromString("f75c76d2-129e-4dad-a1dd-7866124401e7")
         val FROM_RADIO: UUID = UUID.fromString("2c55e69e-4993-11ed-b878-0242ac120002")
         val FROM_NUM: UUID = UUID.fromString("ed9da18c-a800-4f66-a670-aa7547e34453")
+        const val OP_TIMEOUT_MS = 10_000L
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 }

@@ -109,15 +109,30 @@ class NodeSessionTest {
         feed { channel = Channel.newBuilder().setIndex(0).setSettings(org.meshtastic.proto.ChannelProtos.ChannelSettings.newBuilder().setName("ORPk3Xa9Q1")).build() }
         assertNull(session.prepare(prepare(own = true)))
         assertTrue(first.contentEquals(snapshots.get(num)!!))
-        assertEquals("MyOwn", Snapshot.parse(first).channel0!!.name)
+        assertEquals("MyOwn", Snapshot.parse(first).channels[0]!!.first.name)
     }
 
-    @Test fun clearGivesAnOwnNodeItsSettingsBackAndForgetsTheSnapshot() {
+    @Test fun clearGivesAnOwnNodeItsSettingsBackAndTheSnapshotGoesOnlyWhenToldTheWritesLanded() {
         connect(channel = "MyOwn")
         session.prepare(prepare(own = true)); link.sent.clear()
         assertNull(session.clear(num))
         assertEquals("MyOwn", link.admins().first { it.hasSetChannel() }.setChannel.settings.name)
+        assertEquals(8, link.admins().count { it.hasSetChannel() })
+        assertTrue("still saved until the writes are confirmed", snapshots.get(num) != null)
+        session.forgetSnapshot(num)
         assertNull(snapshots.get(num))
+    }
+
+    @Test fun onlyTheContractsRadioSetupIsAcceptedAndOnlyAfterTheTap() {
+        connect(region = Config.LoRaConfig.RegionCode.UNSET)
+        assertEquals(Ipc.Code.BAD_REQUEST, session.prepare(Json.parseToJsonElement(prepare().toString().replace("EU_868", "US")) as JsonObject))
+        assertEquals(Ipc.Code.REGION_NEEDS_CONFIRM, session.prepare(prepare()))
+    }
+
+    @Test fun aCompletionForAnotherHandshakeIsIgnored() {
+        feed { myInfo = MyNodeInfo.newBuilder().setMyNodeNum(num.toInt()).build() }
+        feed { configCompleteId = 5 }
+        assertTrue(!session.isReady)
     }
 
     @Test fun clearParksAGroupDeviceOnAnOffChannelWithARandomKey() {

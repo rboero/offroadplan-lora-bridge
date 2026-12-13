@@ -57,7 +57,8 @@ class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 
                 onSession?.invoke(false)
             }
             "scan", "identify", "set_names", "clear", "prepare", "send_text" ->
-                if (valid(type, message)) gateway.handle(type, message, reply) else reply(Ipc.error(Ipc.Code.BAD_REQUEST, requestId))
+                if (!valid(type, message)) reply(Ipc.error(Ipc.Code.BAD_REQUEST, requestId))
+                else try { gateway.handle(type, message, reply) } catch (e: RuntimeException) { reply(Ipc.error(Ipc.Code.BAD_REQUEST, requestId)) }
             else -> reply(Ipc.error(Ipc.Code.BAD_REQUEST, requestId))
         }
     }
@@ -101,6 +102,8 @@ class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 
 
     private fun validPrepare(m: JsonObject): Boolean {
         if (!number(m["node_num"]) || m["region"].str() == null || m["modem_preset"].str() == null) return false
+        val position = m["position"] as? JsonObject
+        if (position == null || listOf("smart_min_interval_s", "smart_min_distance_m", "interval_s").any { position[it] != null && !number(position[it]) }) return false
         if (m["position"] !is JsonObject || !m.containsKey("own_node") || !m.containsKey("names")) return false
         val channel = try { m["channel"]?.jsonObject } catch (e: Exception) { null } ?: return false
         if (!number(channel["position_precision"])) return false

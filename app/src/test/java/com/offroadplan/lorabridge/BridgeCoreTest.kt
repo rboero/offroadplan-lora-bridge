@@ -102,8 +102,9 @@ class BridgeCoreTest {
         send(prepare(keyBytes = 16))
         send(prepare(canned = listOf("SOS")))
         send(prepare().replace(""""node_num":123""", """"node_num":"123""""))
+        send(prepare().replace(""""interval_s":120""", """"interval_s":"bad""""))
         assertEquals(listOf("prepare"), node.handled)
-        assertEquals(4, codes().count { it == Ipc.Code.BAD_REQUEST })
+        assertEquals(5, codes().count { it == Ipc.Code.BAD_REQUEST })
     }
 
     @Test fun stopSendsTheBufferAndDropsTheNode() {

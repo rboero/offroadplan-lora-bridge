@@ -68,8 +68,14 @@ class NodeSession(
     /** A region or preset change waiting for the rider's tap on the bridge's screen (contract 2). */
     var pendingConfirm: String? = null; private set
     private val confirmed = HashSet<Long>()
+    private var canned: String? = null
 
     fun start(): Boolean = transport.write(ToRadio.newBuilder().setWantConfigId(WANT_CONFIG_ID).build().toByteArray())
+
+    /** Asks the node for its canned texts; the answer lands in [canned] for the snapshot. */
+    fun askCanned(num: Long) {
+        writeAll(num, listOf(AdminMessage.newBuilder().setGetCannedMessageModuleMessagesRequest(true).build()))
+    }
 
     val channelName: String? get() = channels[0]?.settings?.name?.takeIf { it.isNotEmpty() }
 
@@ -91,7 +97,7 @@ class NodeSession(
             FromRadio.PayloadVariantCase.CHANNEL -> channels[msg.channel.index] = msg.channel
             FromRadio.PayloadVariantCase.METADATA -> firmware = msg.metadata.firmwareVersion
             FromRadio.PayloadVariantCase.NODE_INFO -> if ((msg.nodeInfo.num.toLong() and 0xFFFFFFFFL) == myNum) owner = msg.nodeInfo.user
-            FromRadio.PayloadVariantCase.CONFIG_COMPLETE_ID -> complete = true
+            FromRadio.PayloadVariantCase.CONFIG_COMPLETE_ID -> if (msg.configCompleteId == WANT_CONFIG_ID) complete = true
             FromRadio.PayloadVariantCase.PACKET -> heard(msg.packet)
             else -> Unit
         }
@@ -121,6 +127,14 @@ class NodeSession(
     // ---- what the node hears ----
 
     private fun heard(p: MeshPacket) {
+        // The node's answer to our canned-texts request (for the rider's own settings snapshot).
+        if (p.payloadVariantCase == MeshPacket.PayloadVariantCase.DECODED && p.decoded.portnum == PortNum.ADMIN_APP) {
+            try {
+                val a = AdminMessage.parseFrom(p.decoded.payload)
+                if (a.payloadVariantCase == AdminMessage.PayloadVariantCase.GET_CANNED_MESSAGE_MODULE_MESSAGES_RESPONSE) canned = a.getCannedMessageModuleMessagesResponse
+            } catch (e: com.google.protobuf.InvalidProtocolBufferException) { }
+            return
+        }
         if (p.payloadVariantCase != MeshPacket.PayloadVariantCase.DECODED || p.channel != 0) return
         val channel = channelName ?: return
         val from = p.from.toLong() and 0xFFFFFFFFL
@@ -169,11 +183,13 @@ class NodeSession(
         if (myNum != num) return Ipc.Code.WRONG_NODE
         if (!transport.bonded) return Ipc.Code.NOT_BONDED
         if (!complete) return Ipc.Code.NOT_CONNECTED
-        val region = try { Config.LoRaConfig.RegionCode.valueOf(m["region"].str()!!) } catch (e: IllegalArgumentException) { return Ipc.Code.BAD_REQUEST }
-        val preset = try { Config.LoRaConfig.ModemPreset.valueOf(m["modem_preset"].str()!!) } catch (e: IllegalArgumentException) { return Ipc.Code.BAD_REQUEST }
+        // The contract allows one radio setup: EU_868 and LONG_FAST. Anything else is refused outright.
+        if (m["region"].str() != "EU_868" || m["modem_preset"].str() != "LONG_FAST") return Ipc.Code.BAD_REQUEST
+        val region = Config.LoRaConfig.RegionCode.EU_868
+        val preset = Config.LoRaConfig.ModemPreset.LONG_FAST
         val current = lora ?: Config.LoRaConfig.getDefaultInstance()
-        // A region or preset that differs is never written until the rider confirms it on the bridge's screen.
-        if ((current.region != region || current.modemPreset != preset) && num !in confirmed) {
+        // A different region or preset (or a custom modulation) is never written until the rider taps the bridge's button.
+        if ((current.region != region || current.modemPreset != preset || !current.usePreset) && num !in confirmed) {
             pendingConfirm = "${current.region.name}"
             return Ipc.Code.REGION_NEEDS_CONFIRM
         }
@@ -223,7 +239,9 @@ class NodeSession(
             val s = Snapshot.parse(saved)
             s.lora?.let { writes += AdminMessage.newBuilder().setSetConfig(Config.newBuilder().setLora(it)).build() }
             s.position?.let { writes += AdminMessage.newBuilder().setSetConfig(Config.newBuilder().setPosition(it)).build() }
-            writes += setChannel(0, s.channel0 ?: ChannelSettings.getDefaultInstance(), Channel.Role.PRIMARY)
+            for (i in 0..7) writes += setChannel(i, s.channels[i]?.first ?: ChannelSettings.getDefaultInstance(), s.channels[i]?.second ?: if (i == 0) Channel.Role.PRIMARY else Channel.Role.DISABLED)
+            s.ownerLong?.let { l -> writes += AdminMessage.newBuilder().setSetOwner((owner ?: User.getDefaultInstance()).toBuilder().setLongName(l).setShortName(s.ownerShort ?: "")).build() }
+            s.canned?.let { writes += AdminMessage.newBuilder().setSetCannedMessageModuleMessages(it).build() }
         } else {
             writes += setChannel(0, ChannelSettings.newBuilder().setName(PARKED).setPsk(ByteString.copyFrom(random())).build(), Channel.Role.PRIMARY)
             // Position broadcast off: the largest interval, to be confirmed on the owner's nodes (contract 12).
@@ -232,10 +250,11 @@ class NodeSession(
             )).build()
         }
         writes += AdminMessage.newBuilder().setCommitEditSettings(true).build()
-        if (!writeAll(num, writes)) return Ipc.Code.WRITE_FAILED
-        if (saved != null) snapshots.remove(num)
-        return null
+        return if (writeAll(num, writes)) null else Ipc.Code.WRITE_FAILED
     }
+
+    /** The restore writes reached the node: only now is the saved copy given up. */
+    fun forgetSnapshot(num: Long) = snapshots.remove(num)
 
     /** `set_names`: the radio's long and short name, on this node only. Null when written. */
     fun setNames(num: Long, radioName: String, tag: String): String? {
@@ -267,7 +286,9 @@ class NodeSession(
         transport.write(ToRadio.newBuilder().setPacket(packet).build().toByteArray())
     }
 
-    private fun snapshot(): ByteArray = Snapshot(lora, position, channels[0]?.settings).toBytes()
+    private fun snapshot(): ByteArray = Snapshot(
+        lora, position, channels.mapValues { it.value.settings to it.value.role }, owner?.longName, owner?.shortName, canned,
+    ).toBytes()
 
     companion object {
         const val WANT_CONFIG_ID = 0x0F0F0F0F
@@ -275,12 +296,17 @@ class NodeSession(
     }
 }
 
-/** What `clear` gives an own node back, as three protobuf blobs in one small container. */
-class Snapshot(val lora: Config.LoRaConfig?, val position: Config.PositionConfig?, val channel0: ChannelSettings?) {
+/** What `clear` gives an own node back: the radio and position settings, all eight channels, the names and the canned texts. */
+class Snapshot(
+    val lora: Config.LoRaConfig?, val position: Config.PositionConfig?, val channels: Map<Int, Pair<ChannelSettings, Channel.Role>>,
+    val ownerLong: String?, val ownerShort: String?, val canned: String?,
+) {
     fun toBytes(): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         fun part(b: ByteArray?) { out.write(if (b == null) 0 else 1); val n = b?.size ?: 0; out.write(n shr 8); out.write(n and 0xFF); if (b != null) out.write(b) }
-        part(lora?.toByteArray()); part(position?.toByteArray()); part(channel0?.toByteArray())
+        part(lora?.toByteArray()); part(position?.toByteArray())
+        for (i in 0..7) part(channels[i]?.let { Channel.newBuilder().setIndex(i).setSettings(it.first).setRole(it.second).build().toByteArray() })
+        part(ownerLong?.toByteArray()); part(ownerShort?.toByteArray()); part(canned?.toByteArray())
         return out.toByteArray()
     }
 
@@ -292,10 +318,11 @@ class Snapshot(val lora: Config.LoRaConfig?, val position: Config.PositionConfig
                 val n = ((bytes[i++].toInt() and 0xFF) shl 8) or (bytes[i++].toInt() and 0xFF)
                 return if (present) bytes.copyOfRange(i, i + n).also { i += n } else null
             }
-            return Snapshot(
-                part()?.let { Config.LoRaConfig.parseFrom(it) }, part()?.let { Config.PositionConfig.parseFrom(it) },
-                part()?.let { ChannelSettings.parseFrom(it) },
-            )
+            val lora = part()?.let { Config.LoRaConfig.parseFrom(it) }
+            val pos = part()?.let { Config.PositionConfig.parseFrom(it) }
+            val ch = HashMap<Int, Pair<ChannelSettings, Channel.Role>>()
+            for (k in 0..7) part()?.let { Channel.parseFrom(it) }?.let { ch[k] = it.settings to it.role }
+            return Snapshot(lora, pos, ch, part()?.decodeToString(), part()?.decodeToString(), part()?.decodeToString())
         }
     }
 }
