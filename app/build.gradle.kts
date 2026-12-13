@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.protobuf)
 }
 
 android {
@@ -24,7 +25,13 @@ android {
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 
+protobuf {
+    protoc { artifact = libs.protoc.get().toString() }
+    generateProtoTasks { all().forEach { task -> task.builtins { create("java") { option("lite") } } } }
+}
+
 dependencies {
+    implementation(libs.protobuf.javalite)
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)

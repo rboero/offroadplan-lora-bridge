@@ -17,7 +17,14 @@ class BridgeService : Service() {
     private lateinit var trust: Trust
     private lateinit var messenger: Messenger
 
+    private val core get() = Bridge.core
+
     override fun onCreate() {
+        Bridge.init(this)
+        core.onSession = { up ->
+            if (up) startForegroundService(Intent(this, BridgeService::class.java))
+            else startService(Intent(this, BridgeService::class.java).setAction(ACTION_STOP))
+        }
         trust = CertTrust(packageManager, BuildConfig.OFFROADPLAN_CERT_SHA256)
         messenger = Messenger(Handler(Looper.getMainLooper()) { msg -> handle(msg); true })
     }
@@ -44,20 +51,23 @@ class BridgeService : Service() {
         core.onMessage(trust.isTrusted(msg.sendingUid), msg.sendingUid, data.getInt(Ipc.KEY_VERSION, 0), data.getString(Ipc.KEY_JSON).orEmpty(), reply)
     }
 
-    private companion object {
-        // The Bluetooth side plugs in here; until then the bridge answers honestly that no node is connected.
-        val core = BridgeCore(NoNodeGateway)
+    private fun foreground() {
+        val manager = getSystemService(android.app.NotificationManager::class.java)
+        manager.createNotificationChannel(android.app.NotificationChannel(CHANNEL, "LoRa node link", android.app.NotificationManager.IMPORTANCE_LOW))
+        val open = android.app.PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), android.app.PendingIntent.FLAG_IMMUTABLE)
+        val n = android.app.Notification.Builder(this, CHANNEL).setContentTitle("OffroadPlan LoRa Bridge")
+            .setContentText("Keeping the link to your LoRa node").setSmallIcon(android.R.drawable.stat_sys_data_bluetooth).setContentIntent(open).build()
+        startForeground(1, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
     }
-}
 
-/** No Bluetooth yet: every node request says so. */
-object NoNodeGateway : NodeGateway {
-    override fun handle(type: String, message: kotlinx.serialization.json.JsonObject, reply: (String) -> Unit) {
-        reply(Ipc.error(Ipc.Code.NOT_CONNECTED, message["request_id"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }))
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return START_NOT_STICKY }
+        foreground()
+        return START_NOT_STICKY
     }
-    override fun stop() = Unit
-    override fun status(): String = Ipc.message(
-        "status", "bridge_version" to BuildConfig.VERSION_NAME, "connected" to false,
-        "checks" to mapOf("region_ok" to false, "preset_ok" to false, "channel_ok" to false),
-    )
+
+    private companion object {
+        const val CHANNEL = "link"
+        const val ACTION_STOP = "stop"
+    }
 }

@@ -19,6 +19,8 @@ interface NodeGateway {
 
 /** The IPC rules of docs/IPC.md, free of Android so they are unit-tested: trust, order, validation, buffering. */
 class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 2000) {
+    /** Called with true when a client says hello and false when its session ends (the service keeps its notification in step). */
+    var onSession: ((Boolean) -> Unit)? = null
     private var client: ((String) -> Unit)? = null
     private var clientUid = -1
     private val buffer = ArrayDeque<String>()
@@ -36,6 +38,7 @@ class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 
             if (message!!["app_version"].str() == null) return reply(Ipc.error(Ipc.Code.BAD_REQUEST))
             client = reply
             clientUid = uid
+            onSession?.invoke(true)
             reply(gateway.status())
             while (buffer.isNotEmpty()) reply(buffer.removeFirst())
             return
@@ -51,6 +54,7 @@ class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 
                 gateway.stop()
                 client = null
                 clientUid = -1
+                onSession?.invoke(false)
             }
             "scan", "identify", "set_names", "clear", "prepare", "send_text" ->
                 if (valid(type, message)) gateway.handle(type, message, reply) else reply(Ipc.error(Ipc.Code.BAD_REQUEST, requestId))
@@ -71,6 +75,7 @@ class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 
     @Synchronized fun clientGone() {
         client = null
         clientUid = -1
+        onSession?.invoke(false)
     }
 
     @Synchronized fun buffered(): Int = buffer.size
