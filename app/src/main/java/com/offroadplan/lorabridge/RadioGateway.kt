@@ -18,11 +18,23 @@ import kotlinx.serialization.json.JsonObject
 class RadioGateway(private val context: Context, private val snapshots: Snapshots, private val publish: (String) -> Unit) : NodeGateway {
     private val main = Handler(Looper.getMainLooper())
     private val handles = HashMap<String, BluetoothDevice>()
-    private var session: NodeSession = newSession()
+    private lateinit var session: NodeSession
     private val ble = BleNode(context, { bytes -> session.onFromRadio(bytes); changed?.invoke() }, { up -> if (!up) session = newSession(); publish(status()); changed?.invoke() })
 
-    private fun <T> guarded(id: String?, reply: (String) -> Unit, block: () -> T): T? = try { block() } catch (e: RuntimeException) {
-        reply(Ipc.error(Ipc.Code.BAD_REQUEST, id)); null
+    init { session = newSession() }
+
+    /** A request whose numbers do not fit (or anything else that throws) is a bad request, never a crash or a success. */
+    private fun guarded(block: () -> String?): String? = try { block() } catch (e: RuntimeException) { Ipc.Code.BAD_REQUEST }
+
+    // Setting writes (prepare, clear, set_names) run one at a time, so a restore and a prepare never interleave.
+    private val jobs = ArrayDeque<(() -> Unit) -> Unit>()
+    private var running = false
+    private fun serial(job: (() -> Unit) -> Unit) { jobs.addLast(job); pump() }
+    private fun pump() {
+        if (running) return
+        val job = jobs.removeFirstOrNull() ?: return
+        running = true
+        job { running = false; pump() }
     }
     private var pendingIdentify: ((Boolean) -> Unit)? = null
 
@@ -74,32 +86,34 @@ class RadioGateway(private val context: Context, private val snapshots: Snapshot
                     val mine = newSession().also { session = it }
                     mine.start()
                     ble.drain() // the handshake is a write followed by a read, not a wait for a notification
-                    waitReady(mine, 20) { ready ->
-                        if (ready && session === mine) { mine.myNum?.let { mine.askCanned(it) }; reply(mine.identity(id)) } else fail(Ipc.Code.NOT_CONNECTED)
-                    }
+                    waitReady(mine, 20) { ready -> if (ready && session === mine) reply(mine.identity(id)) else fail(Ipc.Code.NOT_CONNECTED) }
                 }
             }
-            "set_names" -> guarded(id, reply) { session.setNames(message["node_num"].str()!!.toLong(), message["radio_name"].str()!!, message["tag"].str()!!) }
-                .let { err -> afterWrites(err, id, reply) { ok, e -> done(reply, id, "done", e) } }
-            "prepare" -> {
-                val err = guarded(id, reply) { session.prepare(message) }
-                afterWrites(err, id, reply) { ok, e -> if (e == null) done(reply, id, "prepared", null, "node_num" to session.myNum) else fail(e) }
-                changed?.invoke()
+            "set_names" -> serial { finish ->
+                val err = guarded { session.setNames(message["node_num"].str()!!.toLong(), message["radio_name"].str()!!, message["tag"].str()!!) }
+                afterWrites(err) { _, e -> done(reply, id, "done", e); finish() }
+            }
+            "prepare" -> serial { finish ->
+                val err = guarded { session.prepare(message) }
+                afterWrites(err) { _, e -> if (e == null) done(reply, id, "prepared", null, "node_num" to session.myNum) else fail(e); changed?.invoke(); finish() }
             }
             "clear" -> {
                 val num = message["node_num"].str()!!.toLong()
                 // Out of range: nothing is written and the answer says so; OffroadPlan asks again when the node is back.
-                if (!ble.connected || session.myNum != num) reply(Ipc.message("cleared", "request_id" to id, "node_num" to num, "ok" to false, "pending" to true))
-                else {
-                    val err = session.clear(num)
-                    // The saved copy is given up only after the restore writes reached the node.
-                    afterWrites(err, id, reply) { ok, e ->
-                        if (ok) session.forgetSnapshot(num)
-                        reply(Ipc.message("cleared", "request_id" to id, "node_num" to num, "ok" to ok, "pending" to (!ok && e == Ipc.Code.WRITE_FAILED), "error" to e))
+                serial { finish ->
+                    if (!ble.connected || session.myNum != num) {
+                        reply(Ipc.message("cleared", "request_id" to id, "node_num" to num, "ok" to false, "pending" to true)); finish()
+                    } else {
+                        val err = guarded { session.clear(num) }
+                        // The saved copy is given up only after the restore writes reached the node.
+                        afterWrites(err) { ok, e ->
+                            if (ok) session.forgetSnapshot(num)
+                            reply(Ipc.message("cleared", "request_id" to id, "node_num" to num, "ok" to ok, "pending" to (!ok && e == Ipc.Code.WRITE_FAILED), "error" to e)); finish()
+                        }
                     }
                 }
             }
-            "send_text" -> afterWrites(session.sendText(message["text"].str()!!), id, reply) { ok, e -> done(reply, id, "sent", e) }
+            "send_text" -> afterWrites(session.sendText(message["text"].str()!!)) { _, e -> done(reply, id, "sent", e) }
         }
     }
 
@@ -107,15 +121,19 @@ class RadioGateway(private val context: Context, private val snapshots: Snapshot
         reply(Ipc.message(type, "request_id" to id, "ok" to (err == null), "error" to err, *extra))
 
     /** Reports after the queued writes reached the node (or the link failed): enqueued is not written. */
-    private fun afterWrites(err: String?, id: String?, reply: (String) -> Unit, then: (Boolean, String?) -> Unit) {
+    private fun afterWrites(err: String?, then: (Boolean, String?) -> Unit) {
         if (err != null) return then(false, err)
         ble.whenIdle { ok -> then(ok, if (ok) null else Ipc.Code.WRITE_FAILED) }
     }
 
-    private fun waitReady(s: NodeSession, seconds: Int, then: (Boolean) -> Unit) {
-        if (s.isReady) return then(true)
-        if (seconds <= 0 || !ble.connected || session !== s) return then(false)
-        main.postDelayed({ waitReady(s, seconds - 1, then) }, 1000)
+    /** Ready means the config is in; then the node's own canned texts are asked for (for the snapshot) and waited for a few seconds. */
+    private fun waitReady(s: NodeSession, seconds: Int, askedAt: Int = -1, then: (Boolean) -> Unit) {
+        var asked = askedAt
+        if (s.isReady && asked < 0) { s.myNum?.let { s.askCanned(it) }; asked = seconds }
+        if (s.isReady && (s.cannedKnown || asked - seconds >= 5)) return then(true)
+        if (seconds <= 0 || !ble.connected || session !== s) return then(s.isReady && session === s)
+        val a = asked
+        main.postDelayed({ waitReady(s, seconds - 1, a, then) }, 1000)
     }
 
     private companion object { const val SCAN_MS = 8000L }

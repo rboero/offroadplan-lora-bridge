@@ -69,6 +69,7 @@ class NodeSession(
     var pendingConfirm: String? = null; private set
     private val confirmed = HashSet<Long>()
     private var canned: String? = null
+    val cannedKnown: Boolean get() = canned != null
 
     fun start(): Boolean = transport.write(ToRadio.newBuilder().setWantConfigId(WANT_CONFIG_ID).build().toByteArray())
 
@@ -303,6 +304,7 @@ class Snapshot(
 ) {
     fun toBytes(): ByteArray {
         val out = java.io.ByteArrayOutputStream()
+        out.write(FORMAT)
         fun part(b: ByteArray?) { out.write(if (b == null) 0 else 1); val n = b?.size ?: 0; out.write(n shr 8); out.write(n and 0xFF); if (b != null) out.write(b) }
         part(lora?.toByteArray()); part(position?.toByteArray())
         for (i in 0..7) part(channels[i]?.let { Channel.newBuilder().setIndex(i).setSettings(it.first).setRole(it.second).build().toByteArray() })
@@ -311,8 +313,12 @@ class Snapshot(
     }
 
     companion object {
+        private const val FORMAT = 0xFE
+
         fun parse(bytes: ByteArray): Snapshot {
-            var i = 0
+            // The first build saved three parts (radio, position, channel 0) with no marker: a saved copy is never lost to a format change.
+            val legacy = (bytes[0].toInt() and 0xFF) != FORMAT
+            var i = if (legacy) 0 else 1
             fun part(): ByteArray? {
                 val present = bytes[i++].toInt() == 1
                 val n = ((bytes[i++].toInt() and 0xFF) shl 8) or (bytes[i++].toInt() and 0xFF)
@@ -321,6 +327,7 @@ class Snapshot(
             val lora = part()?.let { Config.LoRaConfig.parseFrom(it) }
             val pos = part()?.let { Config.PositionConfig.parseFrom(it) }
             val ch = HashMap<Int, Pair<ChannelSettings, Channel.Role>>()
+            if (legacy) return Snapshot(lora, pos, part()?.let { ChannelSettings.parseFrom(it) }?.let { mapOf(0 to (it to Channel.Role.PRIMARY)) } ?: ch, null, null, null)
             for (k in 0..7) part()?.let { Channel.parseFrom(it) }?.let { ch[k] = it.settings to it.role }
             return Snapshot(lora, pos, ch, part()?.decodeToString(), part()?.decodeToString(), part()?.decodeToString())
         }

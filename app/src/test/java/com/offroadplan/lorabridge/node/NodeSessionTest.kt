@@ -129,6 +129,16 @@ class NodeSessionTest {
         assertEquals(Ipc.Code.REGION_NEEDS_CONFIRM, session.prepare(prepare()))
     }
 
+    @Test fun aSnapshotSavedByTheFirstBuildStillRestores() {
+        val old = java.io.ByteArrayOutputStream()
+        fun part(b: ByteArray?) { old.write(if (b == null) 0 else 1); val n = b?.size ?: 0; old.write(n shr 8); old.write(n and 0xFF); if (b != null) old.write(b) }
+        part(null); part(null); part(org.meshtastic.proto.ChannelProtos.ChannelSettings.newBuilder().setName("Mine").build().toByteArray())
+        snapshots.put(num, old.toByteArray())
+        connect(channel = "ORPk3Xa9Q1")
+        assertNull(session.clear(num))
+        assertEquals("Mine", link.admins().first { it.hasSetChannel() }.setChannel.settings.name)
+    }
+
     @Test fun aCompletionForAnotherHandshakeIsIgnored() {
         feed { myInfo = MyNodeInfo.newBuilder().setMyNodeNum(num.toInt()).build() }
         feed { configCompleteId = 5 }

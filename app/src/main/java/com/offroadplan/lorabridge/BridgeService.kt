@@ -68,7 +68,7 @@ class BridgeService : Service() {
     /** Another app can start this exported service: only the start our own hello caused gets a notification. */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (sessionUp) {
-            try { foreground() } catch (e: RuntimeException) { /* e.g. Bluetooth permission not granted yet on Android 14+ */ }
+            try { foreground() } catch (e: RuntimeException) { stopSelf() /* e.g. Bluetooth permission not granted yet on Android 14+: an unpromoted start must end */ }
         }
         return START_NOT_STICKY
     }
