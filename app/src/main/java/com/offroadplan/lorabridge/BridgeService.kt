@@ -30,13 +30,18 @@ class BridgeService : Service() {
     }
 
     private fun handle(msg: Message) {
-        val to = msg.replyTo
+        val to = msg.replyTo ?: return // nowhere to answer: nothing to do, and no session starts
         val reply: (String) -> Unit = { json ->
-            to?.send(Message.obtain(null, Ipc.WHAT).apply { data = Bundle().apply { putInt(Ipc.KEY_VERSION, Ipc.VERSION); putString(Ipc.KEY_JSON, json) } })
+            try {
+                to.send(Message.obtain(null, Ipc.WHAT).apply { data = Bundle().apply { putInt(Ipc.KEY_VERSION, Ipc.VERSION); putString(Ipc.KEY_JSON, json) } })
+            } catch (e: android.os.RemoteException) {
+                // The caller went away before the answer: its session ends.
+                core.clientGone()
+            }
         }
         if (msg.what != Ipc.WHAT) return
         val data = msg.data
-        core.onMessage(trust.isTrusted(msg.sendingUid), data.getInt(Ipc.KEY_VERSION, Ipc.VERSION), data.getString(Ipc.KEY_JSON).orEmpty(), reply)
+        core.onMessage(trust.isTrusted(msg.sendingUid), msg.sendingUid, data.getInt(Ipc.KEY_VERSION, 0), data.getString(Ipc.KEY_JSON).orEmpty(), reply)
     }
 
     private companion object {

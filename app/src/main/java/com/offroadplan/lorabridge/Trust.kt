@@ -15,9 +15,11 @@ class CertTrust(private val packageManager: PackageManager, expectedSha256Hex: S
 
     override fun isTrusted(uid: Int): Boolean {
         if (expected.length != 64) return false
+        // A shared user id mixes packages that the package manager may not all list: only a single-package uid is trusted.
+        if (packageManager.getNameForUid(uid)?.startsWith("shared:") != false) return false
         val names = packageManager.getPackagesForUid(uid).orEmpty()
-        if (names.isEmpty()) return false
-        return names.all { signedWith(it) }
+        if (names.size != 1) return false
+        return signedWith(names[0])
     }
 
     @Suppress("DEPRECATION")

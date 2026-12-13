@@ -20,29 +20,37 @@ interface NodeGateway {
 /** The IPC rules of docs/IPC.md, free of Android so they are unit-tested: trust, order, validation, buffering. */
 class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 2000) {
     private var client: ((String) -> Unit)? = null
+    private var clientUid = -1
     private val buffer = ArrayDeque<String>()
 
     /** Handles one message from a caller. [reply] is that message's `replyTo`. */
-    @Synchronized fun onMessage(trusted: Boolean, version: Int, text: String, reply: (String) -> Unit) {
+    @Synchronized fun onMessage(trusted: Boolean, uid: Int, version: Int, text: String, reply: (String) -> Unit) {
         if (!trusted) return reply(Ipc.error(Ipc.Code.NOT_ALLOWED))
         if (version > Ipc.VERSION) return reply(Ipc.error(Ipc.Code.UNSUPPORTED_VERSION))
-        val message = Ipc.parse(text) ?: return reply(Ipc.error(Ipc.Code.BAD_REQUEST))
-        val type = message["type"].str()!!
-        val requestId = message["request_id"].str()
+        if (version < 1) return reply(Ipc.error(Ipc.Code.BAD_REQUEST))
+        val message = Ipc.parse(text)
+        val type = message?.get("type").str()
+        val requestId = message?.get("request_id").str()
         if (type == "hello") {
+            // A hello names the one client the buffer and the live events go to; it needs a version to say.
+            if (message!!["app_version"].str() == null) return reply(Ipc.error(Ipc.Code.BAD_REQUEST))
             client = reply
+            clientUid = uid
             reply(gateway.status())
             while (buffer.isNotEmpty()) reply(buffer.removeFirst())
             return
         }
-        // Nothing is answered, or sent, to a caller that has not said hello.
-        if (client == null) return reply(Ipc.error(Ipc.Code.NOT_ALLOWED, requestId))
+        // Nothing is answered, or sent, until a hello arrives, and only the sender of that hello is served.
+        if (client == null) return
+        if (uid != clientUid) return reply(Ipc.error(Ipc.Code.NOT_ALLOWED, requestId))
+        if (message == null || type == null) return reply(Ipc.error(Ipc.Code.BAD_REQUEST))
         client = reply
         when (type) {
             "stop" -> {
                 while (buffer.isNotEmpty()) reply(buffer.removeFirst())
                 gateway.stop()
                 client = null
+                clientUid = -1
             }
             "scan", "identify", "set_names", "clear", "prepare", "send_text" ->
                 if (valid(type, message)) gateway.handle(type, message, reply) else reply(Ipc.error(Ipc.Code.BAD_REQUEST, requestId))
@@ -62,17 +70,18 @@ class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 
     /** The client went away (unbound): later events are kept again. */
     @Synchronized fun clientGone() {
         client = null
+        clientUid = -1
     }
 
     @Synchronized fun buffered(): Int = buffer.size
 
     private fun valid(type: String, m: JsonObject): Boolean {
-        if (m["request_id"].str() == null && type != "send_text") return false
+        if (m["request_id"].str() == null) return false
         return when (type) {
             "scan" -> true
             "identify" -> m["handle"].str() != null
-            "clear" -> m["node_num"].str()?.toLongOrNull() != null
-            "set_names" -> m["node_num"].str()?.toLongOrNull() != null &&
+            "clear" -> number(m["node_num"])
+            "set_names" -> number(m["node_num"]) &&
                 (m["radio_name"].str()?.toByteArray(Charsets.UTF_8)?.size ?: Int.MAX_VALUE) <= 39 &&
                 (m["tag"].str()?.length ?: Int.MAX_VALUE) <= 4
             "send_text" -> m["text"].str()?.let(Ipc::allowedText) == true
@@ -81,9 +90,15 @@ class BridgeCore(private val gateway: NodeGateway, private val bufferMax: Int = 
         }
     }
 
+    /** A JSON number, not a quoted one. */
+    private fun number(e: kotlinx.serialization.json.JsonElement?): Boolean =
+        e is kotlinx.serialization.json.JsonPrimitive && !e.isString && e.content.toLongOrNull() != null
+
     private fun validPrepare(m: JsonObject): Boolean {
-        if (m["node_num"].str()?.toLongOrNull() == null || m["region"].str() == null || m["modem_preset"].str() == null) return false
+        if (!number(m["node_num"]) || m["region"].str() == null || m["modem_preset"].str() == null) return false
+        if (m["position"] !is JsonObject || !m.containsKey("own_node") || !m.containsKey("names")) return false
         val channel = try { m["channel"]?.jsonObject } catch (e: Exception) { null } ?: return false
+        if (!number(channel["position_precision"])) return false
         val name = channel["name"].str() ?: return false
         if (name.toByteArray(Charsets.UTF_8).size !in 1..11) return false
         val key = try { Base64.getDecoder().decode(channel["psk"].str() ?: return false) } catch (e: IllegalArgumentException) { return false }
