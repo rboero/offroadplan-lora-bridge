@@ -19,6 +19,7 @@ class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var info: TextView
     private lateinit var confirm: Button
+    private lateinit var allow: Button
     private val tick = object : Runnable {
         override fun run() { refresh(); main.postDelayed(this, 1000) }
     }
@@ -31,7 +32,7 @@ class MainActivity : Activity() {
             text = "Set the radio region to EU 868"
             setOnClickListener { Bridge.gateway.confirmRegion(); refresh() }
         }
-        val allow = Button(this).apply { text = "Allow Bluetooth and notifications"; setOnClickListener { askPermissions() } }
+        allow = Button(this).apply { text = "Allow Bluetooth and notifications"; setOnClickListener { askPermissions() } }
         // Always there: where the request shows nothing (asked and refused before, or a system that hides it), the switches are here.
         val settings = Button(this).apply { text = "Open this app's permission settings"; setOnClickListener { openSettings() } }
         setContentView(LinearLayout(this).apply {
@@ -74,6 +75,8 @@ class MainActivity : Activity() {
             Permissions.summary(Build.VERSION.SDK_INT) { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED } + "\n\n" +
             (if (pending != null) "The node's radio region is $pending. Trip tracking needs EU 868 (Europe). Tap the button only if you are using the radio in Europe." else "") +
             "\n\nWorks with Meshtastic® nodes. Not affiliated with the Meshtastic project.\nGPL-3.0. Source: https://github.com/rboero/offroadplan-lora-bridge\nThis app has no internet access."
+        // Nothing left to allow: the button goes (the status lines above say so).
+        allow.visibility = if (missing().isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
         confirm.visibility = if (pending != null) android.view.View.VISIBLE else android.view.View.GONE
     }
 
