@@ -73,6 +73,7 @@ class MainActivity : Activity() {
         info.text = "OffroadPlan LoRa Bridge ${BuildConfig.VERSION_NAME}\n\n" +
             (if (node.isReady) "Node connected (${node.firmware ?: "firmware unknown"})." else "No node connected.") + "\n\n" +
             Permissions.summary(Build.VERSION.SDK_INT) { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED } + "\n\n" +
+            (Bridge.gateway.lastScan?.let { it.describe(android.text.format.DateFormat.format("HH:mm:ss", it.at).toString()) + "\n\n" } ?: "No scan yet.\n\n") +
             (if (pending != null) "The node's radio region is $pending. Trip tracking needs EU 868 (Europe). Tap the button only if you are using the radio in Europe." else "") +
             "\n\nWorks with Meshtastic® nodes. Not affiliated with the Meshtastic project.\nGPL-3.0. Source: https://github.com/rboero/offroadplan-lora-bridge\nThis app has no internet access."
         // Nothing left to allow: the button goes (the status lines above say so).

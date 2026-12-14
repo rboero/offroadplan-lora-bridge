@@ -12,8 +12,8 @@ android {
         applicationId = "com.offroadplan.lorabridge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
         // SHA-256 (hex, no colons) of the signing certificate OffroadPlan is released with. Empty refuses every caller.
         buildConfigField("String", "OFFROADPLAN_CERT_SHA256", "\"${providers.gradleProperty("bridge.offroadplanCert").orNull.orEmpty()}\"")
     }

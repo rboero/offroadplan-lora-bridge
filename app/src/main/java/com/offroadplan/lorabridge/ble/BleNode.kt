@@ -12,6 +12,7 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.util.Log
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -53,15 +54,47 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
     /** Android 8 to 11 cannot scan without the location permission, which this app never asks for: it lists the already-paired nodes instead. */
     fun pairedNodes(): List<BluetoothDevice> = if (Build.VERSION.SDK_INT >= 31) emptyList() else adapter?.bondedDevices.orEmpty().filter { it.name?.startsWith("Meshtastic") == true }
 
-    fun scan(millis: Long, done: (List<ScanResult>) -> Unit) {
-        val scanner = adapter?.bluetoothLeScanner ?: return done(emptyList())
+    /**
+     * Looks for nodes for [millis] by their service UUID; when that finds none (and Android did not refuse the scan), once
+     * more without a filter, keeping only names that start with "Meshtastic". Every step is logged under "lorabridge" and
+     * reported in a [ScanReport].
+     */
+    fun scan(millis: Long, clock: () -> Long = System::currentTimeMillis, done: (List<ScanResult>, ScanReport) -> Unit) {
+        val scanner = adapter?.bluetoothLeScanner
+        if (scanner == null) {
+            Log.w(TAG, "scan: no BLE scanner (Bluetooth off or not available)")
+            return done(emptyList(), ScanReport(clock(), emptyList(), error = NO_SCANNER))
+        }
+        pass(scanner, millis, ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()) { byService, error ->
+            Log.i(TAG, "scan by service: ${byService.size} found, error=$error")
+            val names = byService.values.map { it.device.name ?: "(no name)" }
+            if (byService.isNotEmpty() || error != null) {
+                return@pass done(byService.values.toList(), ScanReport(clock(), names, error = error))
+            }
+            pass(scanner, millis, null) { all, error2 ->
+                val seen = all.values.map { it.scanRecord?.deviceName ?: it.device.name ?: "(no name)" }
+                val nodes = all.values.filter { ScanReport.looksLikeNode(it.scanRecord?.deviceName ?: it.device.name) }
+                Log.i(TAG, "scan by name: ${all.size} devices seen, ${nodes.size} look like nodes, error=$error2, names=$seen")
+                done(nodes, ScanReport(clock(), emptyList(), seen.distinct().take(20), fallbackRan = true, error = error2))
+            }
+        }
+    }
+
+    private fun pass(scanner: android.bluetooth.le.BluetoothLeScanner, millis: Long, filter: ScanFilter?, finished: (Map<String, ScanResult>, Int?) -> Unit) {
         val found = LinkedHashMap<String, ScanResult>()
+        var error: Int? = null
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) { found[result.device.address] = result }
+            override fun onScanFailed(errorCode: Int) { error = errorCode; Log.w(TAG, "scan failed: ${ScanReport.errorName(errorCode)}") }
         }
-        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()
-        scanner.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
-        main.postDelayed({ scanner.stopScan(callback); done(found.values.toList()) }, millis)
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        try {
+            scanner.startScan(if (filter == null) null else listOf(filter), settings, callback)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "scan refused: ${e.message}")
+            return finished(emptyMap(), SECURITY)
+        }
+        main.postDelayed({ try { scanner.stopScan(callback) } catch (e: SecurityException) { } ; finished(found, error) }, millis)
     }
 
     // ---- connect: bond first (PIN pairing is the system's), then GATT ----
@@ -230,6 +263,10 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
         val FROM_RADIO: UUID = UUID.fromString("2c55e69e-4993-11ed-b878-0242ac120002")
         val FROM_NUM: UUID = UUID.fromString("ed9da18c-a800-4f66-a670-aa7547e34453")
         const val OP_TIMEOUT_MS = 10_000L
+        const val TAG = "lorabridge"
+        /** Our own codes beside Android's ScanCallback ones (1 to 6). */
+        const val NO_SCANNER = 100
+        const val SECURITY = 101
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 }

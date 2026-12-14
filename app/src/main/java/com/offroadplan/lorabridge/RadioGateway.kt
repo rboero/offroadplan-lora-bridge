@@ -44,6 +44,9 @@ class RadioGateway(private val context: Context, private val snapshots: Snapshot
     fun confirmRegion() { session.confirmRegion(); changed?.invoke() }
     val node get() = session
 
+    /** What the last scan saw or why it failed (the bridge screen shows it). */
+    @Volatile var lastScan: ScanReport? = null; private set
+
     /** A session is tied to the link it was made for: once another link starts, its writes and its bond answer are refused. */
     private fun newSession(): NodeSession {
         val link = ble.generation
@@ -73,7 +76,8 @@ class RadioGateway(private val context: Context, private val snapshots: Snapshot
                     val list = old.mapIndexed { i, d -> handles["h$i"] = d; mapOf("handle" to "h$i", "label" to (d.name ?: "Meshtastic"), "rssi" to 0) }
                     return reply(Ipc.message("found", "request_id" to id, "devices" to list))
                 }
-                ble.scan(SCAN_MS) { results ->
+                ble.scan(SCAN_MS) { results, report ->
+                    lastScan = report
                     handles.clear()
                     val list = results.mapIndexed { i, r -> handles["h$i"] = r.device; mapOf("handle" to "h$i", "label" to (r.device.name ?: "Meshtastic"), "rssi" to r.rssi) }
                     reply(Ipc.message("found", "request_id" to id, "devices" to list))
