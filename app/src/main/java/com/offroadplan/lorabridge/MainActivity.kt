@@ -2,7 +2,11 @@ package com.offroadplan.lorabridge
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -28,22 +32,38 @@ class MainActivity : Activity() {
             setOnClickListener { Bridge.gateway.confirmRegion(); refresh() }
         }
         val allow = Button(this).apply { text = "Allow Bluetooth and notifications"; setOnClickListener { askPermissions() } }
+        // Always there: where the request shows nothing (asked and refused before, or a system that hides it), the switches are here.
+        val settings = Button(this).apply { text = "Open this app's permission settings"; setOnClickListener { openSettings() } }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 96, 48, 48)
-            addView(info); addView(allow); addView(confirm)
+            addView(info); addView(allow); addView(settings); addView(confirm)
         })
     }
 
     override fun onResume() { super.onResume(); main.post(tick) }
     override fun onPause() { super.onPause(); main.removeCallbacks(tick) }
 
+    private fun missing() = Permissions.missing(Build.VERSION.SDK_INT) { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
     private fun askPermissions() {
-        val wanted = buildList {
-            if (Build.VERSION.SDK_INT >= 31) { add(Manifest.permission.BLUETOOTH_SCAN); add(Manifest.permission.BLUETOOTH_CONNECT) }
-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
+        val missing = missing()
+        if (missing.isEmpty()) { refresh(); return }
+        // The request shows nothing on some systems once it was refused: the result then comes at once, and says so.
+        requestPermissions(missing.toTypedArray(), REQUEST)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST) return
+        val left = missing()
+        refresh()
+        // Nothing answered (cancelled, or no dialog was possible), or refused with no way to ask again: the settings page.
+        if (left.isNotEmpty() && Permissions.needsSettings(permissions.isEmpty() || grantResults.isEmpty(), left) { shouldShowRequestPermissionRationale(it) }) openSettings()
+    }
+
+    private fun openSettings() {
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
     private fun refresh() {
@@ -51,8 +71,11 @@ class MainActivity : Activity() {
         val pending = Bridge.gateway.pendingRegion
         info.text = "OffroadPlan LoRa Bridge ${BuildConfig.VERSION_NAME}\n\n" +
             (if (node.isReady) "Node connected (${node.firmware ?: "firmware unknown"})." else "No node connected.") + "\n\n" +
+            Permissions.summary(Build.VERSION.SDK_INT) { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED } + "\n\n" +
             (if (pending != null) "The node's radio region is $pending. Trip tracking needs EU 868 (Europe). Tap the button only if you are using the radio in Europe." else "") +
             "\n\nWorks with Meshtastic® nodes. Not affiliated with the Meshtastic project.\nGPL-3.0. Source: https://github.com/rboero/offroadplan-lora-bridge\nThis app has no internet access."
         confirm.visibility = if (pending != null) android.view.View.VISIBLE else android.view.View.GONE
     }
+
+    private companion object { const val REQUEST = 1 }
 }
