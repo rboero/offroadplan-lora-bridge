@@ -10,12 +10,15 @@ data class ScanReport(
     val fallbackRan: Boolean = false,
     /** Android's ScanCallback error code, null when the scan itself ran. */
     val error: Int? = null,
+    /** Meshtastic nodes the system already holds (paired, or connected to some app), with their address: they may not advertise. */
+    val known: List<String> = emptyList(),
 ) {
     fun describe(time: String): String = buildString {
         append("Last scan $time: ")
         if (error != null) append("failed, ${errorName(error)}. ")
         append(if (filtered.isEmpty()) "no node by service" else "nodes by service: ${filtered.joinToString()}")
         if (fallbackRan) append("; by name: ${if (unfiltered.isEmpty()) "nothing at all" else unfiltered.joinToString()}")
+        append(if (known.isEmpty()) "; none paired or connected at system level" else "; paired or connected: ${known.joinToString()}")
         append(".")
     }
 

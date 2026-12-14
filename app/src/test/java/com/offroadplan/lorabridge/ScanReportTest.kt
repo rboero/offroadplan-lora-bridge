@@ -12,12 +12,17 @@ class ScanReportTest {
     }
 
     @Test fun aFallbackThatSawNothingSaysSo_andOneThatSawNamesListsThem() {
-        assertEquals("Last scan 1: no node by service; by name: nothing at all.", ScanReport(0, emptyList(), fallbackRan = true).describe("1"))
-        assertEquals("Last scan 1: no node by service; by name: Meshtastic 5cd0, (no name).", ScanReport(0, emptyList(), listOf("Meshtastic 5cd0", "(no name)"), true).describe("1"))
+        assertEquals("Last scan 1: no node by service; by name: nothing at all; none paired or connected at system level.", ScanReport(0, emptyList(), fallbackRan = true).describe("1"))
+        assertEquals("Last scan 1: no node by service; by name: Meshtastic 5cd0, (no name); none paired or connected at system level.", ScanReport(0, emptyList(), listOf("Meshtastic 5cd0", "(no name)"), true).describe("1"))
     }
 
     @Test fun aNodeFoundByServiceIsListed() {
-        assertEquals("Last scan 1: nodes by service: Meshtastic 5cd0.", ScanReport(0, listOf("Meshtastic 5cd0")).describe("1"))
+        assertEquals("Last scan 1: nodes by service: Meshtastic 5cd0; none paired or connected at system level.", ScanReport(0, listOf("Meshtastic 5cd0")).describe("1"))
+    }
+
+    @Test fun aNodeTheSystemAlreadyHoldsIsListedWithItsAddress() {
+        val text = ScanReport(0, emptyList(), known = listOf("Meshtastic 5cd0 FC:EA:B6:AF:5C:D0")).describe("1")
+        assertTrue(text, text.endsWith("paired or connected: Meshtastic 5cd0 FC:EA:B6:AF:5C:D0."))
     }
 
     @Test fun onlyMeshtasticNamesLookLikeNodes() {

@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import android.os.Handler
 import android.os.Looper
 import com.offroadplan.lorabridge.Ipc.str
@@ -77,9 +78,14 @@ class RadioGateway(private val context: Context, private val snapshots: Snapshot
                     return reply(Ipc.message("found", "request_id" to id, "devices" to list))
                 }
                 ble.scan(SCAN_MS) { results, report ->
-                    lastScan = report
+                    // Nodes the system already holds (paired, or connected by another app) may not advertise: they are offered too.
+                    val known = ble.knownNodes()
+                    lastScan = report.copy(known = known.map { "${it.name} ${it.address}" })
+                    Log.i("lorabridge", "known nodes: ${lastScan?.known}")
                     handles.clear()
-                    val list = results.mapIndexed { i, r -> handles["h$i"] = r.device; mapOf("handle" to "h$i", "label" to (r.device.name ?: "Meshtastic"), "rssi" to r.rssi) }
+                    val seen = results.map { it.device.address }.toSet()
+                    val devices = results.map { Triple(it.device, it.device.name ?: "Meshtastic", it.rssi) } + known.filter { it.address !in seen }.map { Triple(it, (it.name ?: "Meshtastic") + " (paired)", 0) }
+                    val list = devices.mapIndexed { i, (d, label, rssi) -> handles["h$i"] = d; mapOf("handle" to "h$i", "label" to label, "rssi" to rssi) }
                     reply(Ipc.message("found", "request_id" to id, "devices" to list))
                 }
             }

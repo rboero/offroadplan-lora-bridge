@@ -60,6 +60,15 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
      * more without a filter, keeping only names that start with "Meshtastic". Every step is logged under "lorabridge" and
      * reported in a [ScanReport].
      */
+    /** Meshtastic nodes the system already knows: paired (any Android) or connected through some app. They can stop advertising. */
+    @android.annotation.SuppressLint("MissingPermission")
+    fun knownNodes(): List<BluetoothDevice> {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val connected = try { manager.getConnectedDevices(android.bluetooth.BluetoothProfile.GATT) } catch (e: SecurityException) { emptyList() }
+        val bonded = try { adapter?.bondedDevices.orEmpty() } catch (e: SecurityException) { emptySet() }
+        return (bonded + connected).filter { ScanReport.looksLikeNode(it.name) }.distinctBy { it.address }
+    }
+
     fun scan(millis: Long, clock: () -> Long = System::currentTimeMillis, done: (List<ScanResult>, ScanReport) -> Unit) {
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
@@ -68,18 +77,21 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
         }
         pass(scanner, millis, ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()) { byService, error ->
             Log.i(TAG, "scan by service: ${byService.size} found, error=$error")
-            val names = byService.values.map { it.device.name ?: "(no name)" }
+            val names = byService.values.map { named(it) }
             if (byService.isNotEmpty() || error != null) {
                 return@pass done(byService.values.toList(), ScanReport(clock(), names, error = error))
             }
             pass(scanner, millis, null) { all, error2 ->
-                val seen = all.values.map { it.scanRecord?.deviceName ?: it.device.name ?: "(no name)" }
+                val seen = all.values.map { named(it) }
                 val nodes = all.values.filter { ScanReport.looksLikeNode(it.scanRecord?.deviceName ?: it.device.name) }
                 Log.i(TAG, "scan by name: ${all.size} devices seen, ${nodes.size} look like nodes, error=$error2, names=$seen")
                 done(nodes, ScanReport(clock(), emptyList(), seen.distinct().take(20), fallbackRan = true, error = error2))
             }
         }
     }
+
+    /** The name a result shows, or "(no name AA:BB:..)" so an unnamed one can be matched by its address. */
+    private fun named(r: ScanResult) = r.scanRecord?.deviceName ?: r.device.name ?: "(no name ${r.device.address})"
 
     private fun pass(scanner: android.bluetooth.le.BluetoothLeScanner, millis: Long, filter: ScanFilter?, finished: (Map<String, ScanResult>, Int?) -> Unit) {
         val found = LinkedHashMap<String, ScanResult>()
