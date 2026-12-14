@@ -13,6 +13,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.util.Log
+import com.offroadplan.lorabridge.ScanReport
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
