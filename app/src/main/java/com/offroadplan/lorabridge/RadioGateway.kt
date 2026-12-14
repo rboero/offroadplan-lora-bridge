@@ -45,6 +45,10 @@ class RadioGateway(private val context: Context, private val snapshots: Snapshot
     fun confirmRegion() { session.confirmRegion(); changed?.invoke() }
     val node get() = session
 
+    /** The paired node the bridge is waiting to reach (autoConnect), else null. */
+    val waitingFor: String? get() = ble.waitingFor
+    fun cancelWait() { ble.cancelWait(); changed?.invoke() }
+
     /** What the last scan saw or why it failed (the bridge screen shows it). */
     @Volatile var lastScan: ScanReport? = null; private set
 

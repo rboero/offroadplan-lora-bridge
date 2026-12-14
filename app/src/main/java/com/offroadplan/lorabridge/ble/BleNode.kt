@@ -134,13 +134,33 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
         if (!target.createBond()) { bondReceiver = null; context.unregisterReceiver(receiver); done(false) }
     }
 
+    /**
+     * A node already paired is connected with autoConnect: Android keeps trying and connects the moment the node
+     * advertises again (no 30 s timeout), until [WAIT_CAP_MS] or a cancel. [waitingFor] names it meanwhile.
+     */
     private fun openGatt(target: BluetoothDevice, done: (Boolean) -> Unit) {
         connectDone = done
-        gatt = target.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-        if (gatt == null) finishConnect(false)
+        val auto = target.bondState == BluetoothDevice.BOND_BONDED
+        waitingFor = if (auto) (target.name ?: target.address) else null
+        Log.i(TAG, "connect ${target.address} autoConnect=$auto")
+        gatt = target.connectGatt(context, auto, callback, BluetoothDevice.TRANSPORT_LE)
+        if (gatt == null) return finishConnect(false)
+        if (auto) main.postDelayed(waitCap, WAIT_CAP_MS)
+    }
+
+    /** The name of the node this bridge is waiting for (autoConnect pending), else null. */
+    @Volatile var waitingFor: String? = null; private set
+    private val waitCap = Runnable { Log.i(TAG, "wait for the node gave up"); if (connectDone != null) fail() }
+
+    /** The rider cancelled "waiting for the radio": the attempt ends as a failed connect. */
+    fun cancelWait() {
+        if (connectDone == null) return
+        Log.i(TAG, "wait for the node cancelled")
+        close(); finishConnect(false)
     }
 
     private fun finishConnect(ok: Boolean) {
+        main.removeCallbacks(waitCap); waitingFor = null
         val d = connectDone; connectDone = null
         d?.invoke(ok)
     }
@@ -276,6 +296,7 @@ class BleNode(private val context: Context, private val onFromRadio: (ByteArray)
         val FROM_RADIO: UUID = UUID.fromString("2c55e69e-4993-11ed-b878-0242ac120002")
         val FROM_NUM: UUID = UUID.fromString("ed9da18c-a800-4f66-a670-aa7547e34453")
         const val OP_TIMEOUT_MS = 10_000L
+        const val WAIT_CAP_MS = 5 * 60_000L
         const val TAG = "lorabridge"
         /** Our own codes beside Android's ScanCallback ones (1 to 6). */
         const val NO_SCANNER = 100

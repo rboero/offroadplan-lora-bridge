@@ -20,6 +20,7 @@ class MainActivity : Activity() {
     private lateinit var info: TextView
     private lateinit var confirm: Button
     private lateinit var allow: Button
+    private lateinit var cancelWait: Button
     private val tick = object : Runnable {
         override fun run() { refresh(); main.postDelayed(this, 1000) }
     }
@@ -28,6 +29,11 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         Bridge.init(this)
         info = TextView(this).apply { setPadding(0, 0, 0, 48) }
+        cancelWait = Button(this).apply {
+            text = "Cancel waiting for the radio"
+            visibility = android.view.View.GONE
+            setOnClickListener { Bridge.gateway.cancelWait(); refresh() }
+        }
         confirm = Button(this).apply {
             text = "Set the radio region to EU 868"
             setOnClickListener { Bridge.gateway.confirmRegion(); refresh() }
@@ -38,7 +44,7 @@ class MainActivity : Activity() {
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 96, 48, 48)
-            addView(info); addView(allow); addView(settings); addView(confirm)
+            addView(info); addView(cancelWait); addView(allow); addView(settings); addView(confirm)
         })
     }
 
@@ -71,12 +77,13 @@ class MainActivity : Activity() {
         val node = Bridge.gateway.node
         val pending = Bridge.gateway.pendingRegion
         info.text = "OffroadPlan LoRa Bridge ${BuildConfig.VERSION_NAME}\n\n" +
-            (if (node.isReady) "Node connected (${node.firmware ?: "firmware unknown"})." else "No node connected.") + "\n\n" +
+            (if (node.isReady) "Node connected (${node.firmware ?: "firmware unknown"})." else Bridge.gateway.waitingFor?.let { "Waiting for the radio $it… (it connects as soon as it is on and free)" } ?: "No node connected.") + "\n\n" +
             Permissions.summary(Build.VERSION.SDK_INT) { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED } + "\n\n" +
             (Bridge.gateway.lastScan?.let { it.describe(android.text.format.DateFormat.format("HH:mm:ss", it.at).toString()) + "\n\n" } ?: "No scan yet.\n\n") +
             (if (pending != null) "The node's radio region is $pending. Trip tracking needs EU 868 (Europe). Tap the button only if you are using the radio in Europe." else "") +
             "\n\nWorks with Meshtastic® nodes. Not affiliated with the Meshtastic project.\nGPL-3.0. Source: https://github.com/rboero/offroadplan-lora-bridge\nThis app has no internet access."
         // Nothing left to allow: the button goes (the status lines above say so).
+        cancelWait.visibility = if (Bridge.gateway.waitingFor != null) android.view.View.VISIBLE else android.view.View.GONE
         allow.visibility = if (missing().isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
         confirm.visibility = if (pending != null) android.view.View.VISIBLE else android.view.View.GONE
     }
